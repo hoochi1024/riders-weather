@@ -23,7 +23,7 @@
 #include "certs.h"
 
 // ---------- 고정 값 ----------
-#define FW_VERSION      "1.0.0"
+#define FW_VERSION      "1.1.0"
 #define LED_PIN         48          // UICPAL ESP32-S3-N16R8 보드 RGB LED
 #define BOOT_PIN        0           // BOOT 버튼: 5초 누르면 설정 화면
 #define AP_NAME         "BF-WEATHER"
@@ -155,7 +155,7 @@ void startPortal() {
   portalMode = true;
   ledCfg();
   WiFi.disconnect(true);
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);   // STA도 켜 둬야 시리얼 scan이 됨
   WiFi.softAP(AP_NAME, cfgAdminPw.c_str());
   dns.start(53, "*", WiFi.softAPIP());
   server.on("/", HTTP_GET, handlePortalRoot);
@@ -549,15 +549,113 @@ bool runCycle() {
 }
 
 // =====================================================================
+// 시리얼로 설정 넣기 (Arduino IDE 시리얼 모니터, 115200, 줄 끝 "Newline")
+//   ssid 와이파이이름 / pass 비밀번호 / kma 인증키 / token 토큰
+//   repo / branch / adminpw / show / scan / restart / help
+// =====================================================================
+String serialLine;
+
+void printHelp() {
+  Serial.println(F("---- 시리얼 명령 (한 줄씩, 보내면 바로 저장) ----"));
+  Serial.println(F("ssid 와이파이이름     예) ssid MyHome_2G"));
+  Serial.println(F("pass 와이파이비밀번호"));
+  Serial.println(F("kma API허브인증키"));
+  Serial.println(F("token github_pat_..."));
+  Serial.println(F("repo hoochi1024/riders-weather   branch gh-pages   adminpw 관리비밀번호(8자 이상)"));
+  Serial.println(F("show     저장된 값 보기 (비밀 값은 앞뒤만)"));
+  Serial.println(F("scan     주변 와이파이 찾기"));
+  Serial.println(F("restart  저장한 값으로 다시 시작"));
+}
+
+String mask(const String& v) {
+  if (!v.length()) return "(비어 있음)";
+  if (v.length() <= 8) return v.substring(0, 2) + "…(" + v.length() + "자)";
+  return v.substring(0, 4) + "…" + v.substring(v.length() - 3) + " (" + v.length() + "자)";
+}
+
+void handleSerialCmd(String line) {
+  line.trim();
+  if (!line.length()) return;
+  int sp = line.indexOf(' ');
+  String cmd = sp < 0 ? line : line.substring(0, sp);
+  String val = sp < 0 ? "" : line.substring(sp + 1);
+  val.trim();
+  cmd.toLowerCase();
+  const char* key = nullptr;
+  if (cmd == "ssid") key = "ssid";
+  else if (cmd == "pass") key = "pass";
+  else if (cmd == "kma") key = "kma";
+  else if (cmd == "token") key = "token";
+  else if (cmd == "repo") key = "repo";
+  else if (cmd == "branch") key = "branch";
+  else if (cmd == "adminpw") {
+    if (val.length() < 8) { Serial.println(F("관리 비밀번호는 8자 이상이어야 합니다.")); return; }
+    key = "adminpw";
+  }
+  if (key) {
+    if (!val.length() && strcmp(key, "pass")) { Serial.printf("%s 값이 비었습니다.\n", key); return; }
+    prefs.begin("bfw", false); prefs.putString(key, val); prefs.end();
+    loadCfg();
+    bool secret = !strcmp(key, "pass") || !strcmp(key, "kma") || !strcmp(key, "token") || !strcmp(key, "adminpw");
+    Serial.printf("저장했습니다: %s = %s\n", key, secret ? mask(val).c_str() : val.c_str());
+    Serial.println(F("다 넣었으면 restart 를 보내세요."));
+    return;
+  }
+  if (cmd == "show") {
+    Serial.printf("ssid    = %s\n", cfgSsid.length() ? cfgSsid.c_str() : "(비어 있음)");
+    Serial.printf("pass    = %s\n", mask(cfgPass).c_str());
+    Serial.printf("kma     = %s\n", mask(cfgKma).c_str());
+    Serial.printf("token   = %s\n", mask(cfgToken).c_str());
+    Serial.printf("repo    = %s\nbranch  = %s\nadminpw = %s\n", cfgRepo.c_str(), cfgBranch.c_str(), mask(cfgAdminPw).c_str());
+    Serial.printf("와이파이 = %s\n", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "연결 안 됨");
+    return;
+  }
+  if (cmd == "scan") {
+    Serial.println(F("와이파이 찾는 중…"));
+    int n = WiFi.scanNetworks();
+    for (int i = 0; i < n; i++) Serial.printf("  %-32s  %4d dBm  ch%d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
+    Serial.printf("%d개 (ESP32는 2.4 GHz만 보입니다)\n", n);
+    WiFi.scanDelete();
+    return;
+  }
+  if (cmd == "restart") { Serial.println(F("다시 시작합니다.")); delay(300); ESP.restart(); }
+  if (cmd == "help" || cmd == "?") { printHelp(); return; }
+  Serial.println(F("모르는 명령입니다. help 를 보내 보세요."));
+}
+
+void pollSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') { if (serialLine.length()) { handleSerialCmd(serialLine); serialLine = ""; } }
+    else if (serialLine.length() < 300) serialLine += c;
+  }
+}
+
+// 와이파이가 끊긴 이유를 로그로 (비밀번호 틀림, 이름 못 찾음 등)
+void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event != ARDUINO_EVENT_WIFI_STA_DISCONNECTED) return;
+  uint8_t r = info.wifi_sta_disconnected.reason;
+  const char* why = "기타";
+  if (r == WIFI_REASON_NO_AP_FOUND) why = "와이파이 이름을 못 찾음 (이름 오타 또는 5 GHz)";
+  else if (r == WIFI_REASON_AUTH_FAIL || r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT
+           || r == WIFI_REASON_802_1X_AUTH_FAILED) why = "비밀번호가 틀린 것 같음";
+  else if (r == WIFI_REASON_ASSOC_FAIL || r == WIFI_REASON_AUTH_EXPIRE) why = "공유기가 연결을 받아 주지 않음";
+  else if (r == WIFI_REASON_BEACON_TIMEOUT) why = "신호 약함";
+  static uint32_t lastLog = 0;
+  if (millis() - lastLog > 5000) { lastLog = millis(); logf("[와이파이] 끊김 이유 %u: %s", r, why); st.lastErr = String("와이파이: ") + why; }
+}
+
+// =====================================================================
 // 시작
 // =====================================================================
 bool connectWifi(uint32_t waitMs) {
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent(onWifiEvent);
   WiFi.setHostname(HOST_NAME);
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
   uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < waitMs) { delay(250); feed(); }
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < waitMs) { delay(250); feed(); pollSerial(); }
   return WiFi.status() == WL_CONNECTED;
 }
 
@@ -580,6 +678,7 @@ void setup() {
   esp_task_wdt_add(nullptr);
 
   logf("BF WEATHER %s 시작, PSRAM %u KB", FW_VERSION, ESP.getPsramSize() / 1024);
+  logf("시리얼로 설정하려면 help 를 보내세요 (줄 끝: Newline)");
   stnPos = (StnPos*)ps_calloc(MAX_STN, sizeof(StnPos));
   ringRn = (int16_t*)ps_malloc(sizeof(int16_t) * MAX_STN * RING_H);
   obs    = (Obs*)ps_calloc(MAX_STN, sizeof(Obs));
@@ -590,7 +689,7 @@ void setup() {
   memset(ringHour, 0, sizeof(ringHour));
   for (int i = 0; i < MAX_STN * RING_H; i++) ringRn[i] = -1;
 
-  if (!FFat.begin(true)) logf("FFat 시작 실패 (재시작해도 24시간 비 칸이 사라질 수 있음)");
+  if (!FFat.begin(true)) logf("FFat 시작 실패: 도구 메뉴 Partition Scheme을 '16M Flash (3MB APP/9.9MB FATFS)'로 바꿔 다시 올리세요 (지금은 재시작하면 24시간 비 칸이 사라짐)");
   loadStnPos();
   loadRing();
   loadCfg();
@@ -598,7 +697,8 @@ void setup() {
   prefs.begin("bfw", false); bool wantPortal = prefs.getBool("portal", false); if (wantPortal) prefs.remove("portal"); prefs.end();
   if (!cfgReady() || wantPortal || bootHeld(5000)) { startPortal(); return; }
 
-  if (!connectWifi(30000)) { logf("와이파이 연결 실패, 계속 다시 시도합니다"); ledErr(); }
+  if (!connectWifi(30000)) { logf("와이파이 연결 실패 (%s), 계속 다시 시도합니다. 시리얼로 ssid/pass 를 다시 넣을 수 있습니다", cfgSsid.c_str()); ledErr(); }
+  else logf("와이파이 연결됨: %s", WiFi.localIP().toString().c_str());
 
   configTzTime("KST-9", "kr.pool.ntp.org", "time.google.com", "pool.ntp.org");
   for (int i = 0; i < 60 && time(nullptr) < 1700000000; i++) { delay(500); feed(); }
@@ -623,6 +723,7 @@ time_t lastSuccessOrBoot = 0;
 
 void loop() {
   feed();
+  pollSerial();
   if (portalMode) {
     dns.processNextRequest(); server.handleClient(); delay(5);
     // 설정이 이미 있는데 15분 동안 아무것도 안 하면 평소 모드로 다시 시작 (실수로 눌렀을 때)
