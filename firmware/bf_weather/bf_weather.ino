@@ -23,7 +23,7 @@
 #include "certs.h"
 
 // ---------- 고정 값 ----------
-#define FW_VERSION      "1.2.0"
+#define FW_VERSION      "1.3.0"
 #define LED_PIN         48          // UICPAL ESP32-S3-N16R8 보드 RGB LED
 #define BOOT_PIN        0           // BOOT 버튼: 5초 누르면 설정 화면
 #define AP_NAME         "BF-WEATHER"
@@ -56,7 +56,7 @@ uint32_t ringHour[RING_H];
 int16_t* ringRn = nullptr;           // [MAX_STN * RING_H]
 
 // ---------- 이번 관측 값 ----------
-struct Obs { int16_t wd; float ws, ta; int8_t re; float rn60; float hm; bool has; };
+struct Obs { int16_t wd; float ws, ta; int8_t re; float rn15, rn60; float hm; bool has; };
 Obs* obs = nullptr;                  // [MAX_STN]
 
 WebServer server(80);
@@ -372,7 +372,7 @@ String fetchAws(time_t target) {
   for (int i = 0; i < MAX_STN; i++) obs[i].has = false;
   const char* p = body.c_str(); int len = body.length();
   // 기본 칸 위치 (명세서 순서), 머리말이 있으면 그걸로 맞춤
-  int cTm = 0, cStn = 1, cWd = 6, cWs = 7, cTa = 8, cRe = 9, cRn60 = 11, cHm = 14;
+  int cTm = 0, cStn = 1, cWd = 6, cWs = 7, cTa = 8, cRe = 9, cRn15 = 10, cRn60 = 11, cHm = 14;
   const char* tok[40]; int tl[40];
   int count = 0; String obsTm; int dataLines = 0; String firstData;
   int i = 0;
@@ -389,6 +389,7 @@ String fetchAws(time_t target) {
         auto pick = [&](const char* nm, int def) { int k = colIndex(tok, tl, n, nm); return k >= 0 ? k : def; };
         cTm = 0; cStn = a; cWd = w; cWs = pick("WS10", w + 1);
         cTa = pick("TA", 8); cRe = pick("RE", 9); cHm = pick("HM", 14);
+        cRn15 = pick("RN-15m", -1); if (cRn15 < 0) cRn15 = pick("RN_15m", 10);
         cRn60 = pick("RN-60m", -1); if (cRn60 < 0) cRn60 = pick("RN_60m", -1); if (cRn60 < 0) cRn60 = pick("RN-60M", 11);
         logf("AWS 머리말 칸: STN=%d WD10=%d WS10=%d TA=%d RE=%d RN60=%d HM=%d", cStn, cWd, cWs, cTa, cRe, cRn60, cHm);
       }
@@ -406,12 +407,14 @@ String fetchAws(time_t target) {
     double wd = tokNum(tok[cWd], tl[cWd]), ws = tokNum(tok[cWs], tl[cWs]);
     double ta = tokNum(tok[cTa], tl[cTa]), re = tokNum(tok[cRe], tl[cRe]);
     double rn = tokNum(tok[cRn60], tl[cRn60]), hm = tokNum(tok[cHm], tl[cHm]);
+    double rn15 = n > cRn15 ? tokNum(tok[cRn15], tl[cRn15]) : -99;
     // -50 이하 = 관측 없음/오류 (명세서)
     o.wd   = (wd > -50 && ws > -50) ? (int16_t)lround(wd) : -1;
     o.ws   = (ws > -50) ? ws : -1;
     o.ta   = (ta > -50) ? ta : -99;
     o.re   = (re > -50 && re >= 0) ? (re > 0 ? 1 : 0) : -1;
     o.rn60 = (rn > -50 && rn >= 0) ? rn : -1;
+    o.rn15 = (rn15 > -50 && rn15 >= 0) ? rn15 : -1;
     o.hm   = (hm > -50 && hm >= 0) ? hm : -1;
     o.has  = true;
     if (!obsTm.length()) { char b[13]; memcpy(b, tok[cTm], 12); b[12] = 0; obsTm = b; }
@@ -453,7 +456,7 @@ bool buildJson(const String& obsTm, String& out) {
   out += "{\"v\":1,\"made\":"; out += String((uint32_t)now);
   out += ",\"obs\":"; out += String((uint32_t)obsEpoch);
   out += ",\"src\":\"기상청 API허브 AWS 매분자료\"";
-  out += ",\"cols\":[\"stn\",\"lat\",\"lon\",\"wd\",\"ws\",\"ta\",\"re\",\"rn60\",\"rn24\",\"hm\"]";
+  out += ",\"cols\":[\"stn\",\"lat\",\"lon\",\"wd\",\"ws\",\"ta\",\"re\",\"rn15\",\"rn60\",\"rn24\",\"hm\"]";
   out += ",\"unit\":\"wd=deg(불어오는 방향, 10분 평균) ws=m/s(10분 평균) ta=C re=0/1 rn=mm hm=%\"";
   out += ",\"st\":[";
   int n = 0;
@@ -468,6 +471,7 @@ bool buildJson(const String& obsTm, String& out) {
     putNum(out, o.ws, o.ws >= 0, 1); out += ',';
     putNum(out, o.ta, o.ta > -50, 1); out += ',';
     putNum(out, o.re, o.re >= 0, 0); out += ',';
+    putNum(out, o.rn15, o.rn15 >= 0, 1); out += ',';
     putNum(out, o.rn60, o.rn60 >= 0, 1); out += ',';
     float r24 = rain24(id, nowHour);
     putNum(out, r24, r24 >= 0, 1); out += ',';
