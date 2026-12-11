@@ -23,7 +23,7 @@
 #include "certs.h"
 
 // ---------- 고정 값 ----------
-#define FW_VERSION      "1.1.0"
+#define FW_VERSION      "1.2.0"
 #define LED_PIN         48          // UICPAL ESP32-S3-N16R8 보드 RGB LED
 #define BOOT_PIN        0           // BOOT 버튼: 5초 누르면 설정 화면
 #define AP_NAME         "BF-WEATHER"
@@ -200,11 +200,12 @@ void handleStatus() {
 // =====================================================================
 // 응답 본문은 PSRAM에 담긴다 (PSRAM 켜져 있으면 큰 String은 자동으로 PSRAM)
 int httpsRequest(const String& url, const char* method, const String& body, String& out, bool github) {
+  uint16_t readMs = github ? 25000 : 60000;   // 기상청 지점정보는 느리게 올 때가 있음
   WiFiClientSecure client;
   client.setCACert(ROOT_CAS);
   HTTPClient http;
   http.setConnectTimeout(15000);
-  http.setTimeout(25000);
+  http.setTimeout(readMs);
   http.setReuse(false);
   if (!http.begin(client, url)) { out = "begin 실패"; return -1; }
   http.addHeader("User-Agent", "bf-weather/" FW_VERSION);
@@ -373,7 +374,7 @@ String fetchAws(time_t target) {
   // 기본 칸 위치 (명세서 순서), 머리말이 있으면 그걸로 맞춤
   int cTm = 0, cStn = 1, cWd = 6, cWs = 7, cTa = 8, cRe = 9, cRn60 = 11, cHm = 14;
   const char* tok[40]; int tl[40];
-  int count = 0; String obsTm;
+  int count = 0; String obsTm; int dataLines = 0; String firstData;
   int i = 0;
   while (i < len) {
     int s = i; while (i < len && p[i] != '\n') i++;
@@ -384,14 +385,20 @@ String fetchAws(time_t target) {
       int a = colIndex(tok, tl, n, "STN");
       int w = colIndex(tok, tl, n, "WD10");
       if (a >= 0 && w >= 0) {
-        cTm = 0; cStn = a; cWd = w; cWs = colIndex(tok, tl, n, "WS10");
-        cTa = colIndex(tok, tl, n, "TA"); cRe = colIndex(tok, tl, n, "RE");
-        cRn60 = colIndex(tok, tl, n, "RN-60m"); cHm = colIndex(tok, tl, n, "HM");
+        // 이름을 못 찾은 칸은 명세서 순서로 둠
+        auto pick = [&](const char* nm, int def) { int k = colIndex(tok, tl, n, nm); return k >= 0 ? k : def; };
+        cTm = 0; cStn = a; cWd = w; cWs = pick("WS10", w + 1);
+        cTa = pick("TA", 8); cRe = pick("RE", 9); cHm = pick("HM", 14);
+        cRn60 = pick("RN-60m", -1); if (cRn60 < 0) cRn60 = pick("RN_60m", -1); if (cRn60 < 0) cRn60 = pick("RN-60M", 11);
+        logf("AWS 머리말 칸: STN=%d WD10=%d WS10=%d TA=%d RE=%d RN60=%d HM=%d", cStn, cWd, cWs, cTa, cRe, cRn60, cHm);
       }
       continue;
     }
     int n = splitTokens(p + s, l, tok, tl, 40);
-    if (n < 15 || cWs < 0 || cTa < 0 || cRe < 0 || cRn60 < 0 || cHm < 0) continue;
+    dataLines++;
+    if (!firstData.length()) firstData = String(p + s, (unsigned int)min(l, 160));
+    int need = max(max(max(cWs, cTa), max(cRe, cRn60)), max(cHm, cWd));
+    if (n <= need) continue;
     if (tl[cTm] != 12) continue;
     int id = (int)tokNum(tok[cStn], tl[cStn]);
     if (id <= 0 || id >= MAX_STN) continue;
@@ -410,7 +417,14 @@ String fetchAws(time_t target) {
     if (!obsTm.length()) { char b[13]; memcpy(b, tok[cTm], 12); b[12] = 0; obsTm = b; }
     count++;
   }
-  if (count < 100) { setErr("AWS 지점이 너무 적습니다 (" + String(count) + "곳): " + body.substring(0, 80)); return ""; }
+  if (count < 100) {
+    setErr("AWS 지점이 너무 적습니다 (" + String(count) + "곳, 자료 줄 " + String(dataLines) + "개)");
+    logf("---- 기상청 응답 앞부분 (%u바이트) ----", body.length());
+    Serial.println(body.substring(0, 1200));
+    if (firstData.length()) logf("첫 자료 줄: %s", firstData.c_str());
+    logf("---- 끝 ----");
+    return "";
+  }
   st.lastStations = count;
   return obsTm;
 }
