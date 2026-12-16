@@ -23,7 +23,7 @@
 #include "certs.h"
 
 // ---------- 고정 값 ----------
-#define FW_VERSION      "1.3.0"
+#define FW_VERSION      "1.4.0"
 #define LED_PIN         48          // UICPAL ESP32-S3-N16R8 보드 RGB LED
 #define BOOT_PIN        0           // BOOT 버튼: 5초 누르면 설정 화면
 #define AP_NAME         "BF-WEATHER"
@@ -670,6 +670,9 @@ bool connectWifi(uint32_t waitMs) {
   WiFi.mode(WIFI_STA);
   WiFi.onEvent(onWifiEvent);
   WiFi.setHostname(HOST_NAME);
+  // 같은 이름 와이파이가 여러 개(공유기+중계기)면 가장 센 쪽에 붙기. 기본값은 먼저 찾은 쪽에 붙어서 약한 쪽에 걸릴 수 있음
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
   uint32_t t0 = millis();
