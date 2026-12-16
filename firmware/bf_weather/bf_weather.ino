@@ -23,7 +23,7 @@
 #include "certs.h"
 
 // ---------- 고정 값 ----------
-#define FW_VERSION      "1.4.0"
+#define FW_VERSION      "1.4.1"
 #define LED_PIN         48          // UICPAL ESP32-S3-N16R8 보드 RGB LED
 #define BOOT_PIN        0           // BOOT 버튼: 5초 누르면 설정 화면
 #define AP_NAME         "BF-WEATHER"
@@ -651,6 +651,9 @@ void pollSerial() {
 
 // 와이파이가 끊긴 이유를 로그로 (비밀번호 틀림, 이름 못 찾음 등)
 void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) { logf("[와이파이] 공유기에 붙음 (채널 %u), 주소(IP) 받는 중…", info.wifi_sta_connected.channel); return; }
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) { logf("[와이파이] 주소 받음: %s", IPAddress(info.got_ip.ip_info.ip.addr).toString().c_str()); return; }
+  if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP) { logf("[와이파이] 주소 잃음"); return; }
   if (event != ARDUINO_EVENT_WIFI_STA_DISCONNECTED) return;
   uint8_t r = info.wifi_sta_disconnected.reason;
   const char* why = "기타";
@@ -659,8 +662,9 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
            || r == WIFI_REASON_802_1X_AUTH_FAILED) why = "비밀번호가 틀린 것 같음";
   else if (r == WIFI_REASON_ASSOC_FAIL || r == WIFI_REASON_AUTH_EXPIRE) why = "공유기가 연결을 받아 주지 않음";
   else if (r == WIFI_REASON_BEACON_TIMEOUT) why = "신호 약함";
-  static uint32_t lastLog = 0;
-  if (millis() - lastLog > 5000) { lastLog = millis(); logf("[와이파이] 끊김 이유 %u: %s", r, why); st.lastErr = String("와이파이: ") + why; }
+  static uint32_t lastLog = 0; static uint8_t lastR = 0;
+  if (r == WIFI_REASON_ASSOC_LEAVE) return;   // 8 = 기기가 다시 붙으려고 스스로 끊은 것 (원인 아님)
+  if (r != lastR || millis() - lastLog > 5000) { lastLog = millis(); lastR = r; logf("[와이파이] 끊김 이유 %u: %s", r, why); st.lastErr = String("와이파이: ") + why; }
 }
 
 // =====================================================================
@@ -763,7 +767,7 @@ void loop() {
     ledErr();
     if (!wifiLostMs) wifiLostMs = millis();
     if (millis() - wifiLostMs > 600000UL) { logf("와이파이 10분 끊김, 재시작"); delay(200); ESP.restart(); }
-    if (millis() - lastWifiTryMs > 30000) { lastWifiTryMs = millis(); WiFi.disconnect(); WiFi.begin(cfgSsid.c_str(), cfgPass.c_str()); }
+    if (millis() - lastWifiTryMs > 30000) { lastWifiTryMs = millis(); logf("[와이파이] 다시 붙는 중: %s", cfgSsid.c_str()); WiFi.disconnect(); delay(100); WiFi.begin(cfgSsid.c_str(), cfgPass.c_str()); }
     delay(50);
     return;
   }
