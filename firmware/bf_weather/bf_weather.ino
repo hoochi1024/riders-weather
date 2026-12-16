@@ -23,7 +23,7 @@
 #include "certs.h"
 
 // ---------- 고정 값 ----------
-#define FW_VERSION      "1.4.1"
+#define FW_VERSION      "1.5.0"
 #define LED_PIN         48          // UICPAL ESP32-S3-N16R8 보드 RGB LED
 #define BOOT_PIN        0           // BOOT 버튼: 5초 누르면 설정 화면
 #define AP_NAME         "BF-WEATHER"
@@ -37,7 +37,7 @@ static const char* KMA_HOST = "https://apihub.kma.go.kr";
 
 // ---------- 설정 (설정 화면에서 넣고 기기에 저장) ----------
 Preferences prefs;
-String cfgSsid, cfgPass, cfgKma, cfgToken, cfgRepo, cfgBranch, cfgAdminPw;
+String cfgSsid, cfgPass, cfgKma, cfgToken, cfgRepo, cfgBranch, cfgAdminPw, cfgIp;   // cfgIp = "IP 게이트웨이 DNS" (비면 자동 DHCP)
 
 // ---------- 상태 (상태 화면용) ----------
 struct Status {
@@ -100,6 +100,7 @@ void loadCfg() {
   cfgRepo    = prefs.getString("repo", "hoochi1024/riders-weather");
   cfgBranch  = prefs.getString("branch", "gh-pages");
   cfgAdminPw = prefs.getString("adminpw", "bfriders1");
+  cfgIp      = prefs.getString("ip", "");
   prefs.end();
 }
 
@@ -580,6 +581,7 @@ void printHelp() {
   Serial.println(F("kma API허브인증키"));
   Serial.println(F("token github_pat_..."));
   Serial.println(F("repo hoochi1024/riders-weather   branch gh-pages   adminpw 관리비밀번호(8자 이상)"));
+  Serial.println(F("ip 192.168.0.50 192.168.0.1   고정 주소 쓰기 (IP 게이트웨이 [DNS]) / ip dhcp = 자동으로 되돌리기"));
   Serial.println(F("show     저장된 값 보기 (비밀 값은 앞뒤만)"));
   Serial.println(F("scan     주변 와이파이 찾기"));
   Serial.println(F("restart  저장한 값으로 다시 시작"));
@@ -619,12 +621,24 @@ void handleSerialCmd(String line) {
     Serial.println(F("다 넣었으면 restart 를 보내세요."));
     return;
   }
+  if (cmd == "ip") {
+    if (val == "dhcp" || !val.length()) { prefs.begin("bfw", false); prefs.remove("ip"); prefs.end(); loadCfg(); Serial.println(F("자동 주소(DHCP)로 되돌렸습니다. restart 를 보내세요.")); return; }
+    IPAddress a, g, d; int s1 = val.indexOf(' ');
+    String sa = s1 < 0 ? val : val.substring(0, s1), rest = s1 < 0 ? "" : val.substring(s1 + 1); rest.trim();
+    int s2 = rest.indexOf(' ');
+    String sg = s2 < 0 ? rest : rest.substring(0, s2), sd = s2 < 0 ? "" : rest.substring(s2 + 1); sd.trim();
+    if (!a.fromString(sa) || !g.fromString(sg) || (sd.length() && !d.fromString(sd))) { Serial.println(F("예) ip 192.168.0.50 192.168.0.1  (IP 게이트웨이)")); return; }
+    prefs.begin("bfw", false); prefs.putString("ip", val); prefs.end(); loadCfg();
+    Serial.printf("고정 주소 저장: %s\n다 넣었으면 restart 를 보내세요.\n", val.c_str());
+    return;
+  }
   if (cmd == "show") {
     Serial.printf("ssid    = %s\n", cfgSsid.length() ? cfgSsid.c_str() : "(비어 있음)");
     Serial.printf("pass    = %s\n", mask(cfgPass).c_str());
     Serial.printf("kma     = %s\n", mask(cfgKma).c_str());
     Serial.printf("token   = %s\n", mask(cfgToken).c_str());
     Serial.printf("repo    = %s\nbranch  = %s\nadminpw = %s\n", cfgRepo.c_str(), cfgBranch.c_str(), mask(cfgAdminPw).c_str());
+    Serial.printf("ip      = %s\n", cfgIp.length() ? cfgIp.c_str() : "자동(DHCP)");
     Serial.printf("와이파이 = %s\n", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "연결 안 됨");
     return;
   }
@@ -677,6 +691,15 @@ bool connectWifi(uint32_t waitMs) {
   // 같은 이름 와이파이가 여러 개(공유기+중계기)면 가장 센 쪽에 붙기. 기본값은 먼저 찾은 쪽에 붙어서 약한 쪽에 걸릴 수 있음
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  // 고정 주소 (공유기가 주소를 안 줄 때). "IP 게이트웨이 [DNS]", 서브넷은 255.255.255.0
+  if (cfgIp.length()) {
+    IPAddress a, g, d; int s1 = cfgIp.indexOf(' '); String rest = cfgIp.substring(s1 + 1); int s2 = rest.indexOf(' ');
+    if (s1 > 0 && a.fromString(cfgIp.substring(0, s1)) && g.fromString(s2 < 0 ? rest : rest.substring(0, s2))) {
+      if (s2 < 0 || !d.fromString(rest.substring(s2 + 1))) d = g;
+      WiFi.config(a, g, IPAddress(255, 255, 255, 0), d, IPAddress(8, 8, 8, 8));
+      logf("[와이파이] 고정 주소 %s 사용", a.toString().c_str());
+    }
+  }
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
   uint32_t t0 = millis();
